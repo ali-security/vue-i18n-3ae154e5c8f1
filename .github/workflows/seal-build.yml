@@ -1,0 +1,96 @@
+# Seal build: upstream vue-i18n v8.x has no GitHub Actions build or test
+# workflow (tests run on CircleCI, .circleci/config.yml; release.yml only
+# publishes). This workflow translates the CircleCI test job and adds the
+# release build + npm pack.
+name: Seal Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Mocha --grep pattern for the karma unit suite (empty = full suite)"
+        required: false
+        default: ''
+
+jobs:
+  test:
+    name: test (node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # 12 = CircleCI image (circleci/node:12.22-browsers); 14 = release runtime
+        node: [12, 14]
+    env:
+      TZ: Asia/Tokyo
+      CI: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: yarn
+      - name: Install Dependencies
+        run: yarn install --frozen-lockfile
+      - name: Test Coverage
+        if: ${{ inputs.test-filter == '' }}
+        run: yarn test:cover
+      - name: Unittests
+        if: ${{ inputs.test-filter == '' }}
+        run: xvfb-run -a yarn test:unit:ci
+      # The lockfile's chromedriver@102 does not match the runner's Chrome, so
+      # use the runner's matching ChromeDriver. selenium-server 3.141.59 (run
+      # by nightwatch) fails every session on the runner's default Java 25
+      # (bundled ByteBuddy: "IllegalStateException: size = 2" in Augmenter);
+      # run it on Java 11 like the circleci/node:12.22-browsers image did.
+      - name: Use the runner's ChromeDriver for the e2e suite
+        if: ${{ inputs.test-filter == '' }}
+        run: |
+          google-chrome --version
+          "$CHROMEWEBDRIVER/chromedriver" --version
+          cp "$CHROMEWEBDRIVER/chromedriver" node_modules/chromedriver/lib/chromedriver/chromedriver
+      - name: E2E Tests
+        if: ${{ inputs.test-filter == '' }}
+        run: |
+          export PATH="$JAVA_HOME_11_X64/bin:$PATH"
+          java -version
+          yarn test:e2e
+      - name: Filtered unit tests
+        if: ${{ inputs.test-filter != '' }}
+        env:
+          SEAL_TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          cat > config/karma.seal-filter.conf.js <<'EOF'
+          const cover = require('./karma.cover.conf')
+          module.exports = config => {
+            cover(config)
+            config.set({ client: { mocha: { grep: process.env.SEAL_TEST_FILTER } } })
+          }
+          EOF
+          BABEL_ENV=test npx karma start config/karma.seal-filter.conf.js
+
+  pack:
+    name: build and pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          # runtime (and bundled npm 6.14.14) that packed the public tarball
+          node-version: 14.17.4
+          cache: yarn
+      - name: Install Dependencies
+        run: yarn install --frozen-lockfile
+      - name: Build
+        run: yarn build
+      - name: Pack
+        run: |
+          npm --version
+          npm pack
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vue-i18n-tgz
+          path: vue-i18n-*.tgz
+          if-no-files-found: error
